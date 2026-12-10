@@ -75,21 +75,39 @@ def run() -> int:
     update_timer.start(6 * 60 * 60 * 1000)
     qt_app._adguard_update_timer = update_timer  # keep reference
 
-    # Auto-connect on launch: дёргаем connect один раз, но только если VPN
-    # действительно выключен — после первого status. Не дублирует туннель,
-    # если CLI уже был подключён до старта GUI.
-    def _maybe_autoconnect() -> None:
+    # Auto-connect on launch: wait for the first real status report from the
+    # CLI instead of a fixed timer. A fixed delay (previously 900 ms) could
+    # fire before the initial status returned at session start, double-
+    # connecting and racing NetworkManager's DHCP on boot (see PR discussion).
+    # At boot the network may not be ready when the first attempt runs (the
+    # CLI fails before it can even request privileges), so retry a few times.
+    _autoconnect_attempts = {"n": 0}
+
+    def _autoconnect_attempt() -> None:
         if prefs.autoconnect_mode == "off":
             return
-        if state.status.state == "connected":
+        if state.status.state in ("connected", "connecting", "disconnecting"):
             return
+        if _autoconnect_attempts["n"] >= 3:
+            return
+        _autoconnect_attempts["n"] += 1
         if prefs.autoconnect_mode == "fastest":
             runner.connect(fastest=True)
         elif prefs.autoconnect_mode == "last":
-            # без -l CLI сам возьмёт последнюю использованную локацию
+            # no -l: the CLI itself uses the last used location
             runner.connect()
+        # Retry while not connected: covers a not-yet-ready network or a
+        # missed polkit prompt at boot. Stops after 3 attempts (~30 s).
+        QTimer.singleShot(10_000, _autoconnect_attempt)
 
-    QTimer.singleShot(900, _maybe_autoconnect)
+    def _on_first_status(_status) -> None:
+        # Small grace period after the first status so a boot-time connect
+        # doesn't race NetworkManager's DHCP negotiation.
+        QTimer.singleShot(2_000, _autoconnect_attempt)
+
+    state.status_changed.connect(_on_first_status)
+    # Fallback: if the CLI never reports a status, attempt anyway after 15 s.
+    QTimer.singleShot(15_000, _autoconnect_attempt)
 
     # Re-poll status on connect/disconnect completion
     def _on_op_finished(name: str, ok: bool, _msg: str) -> None:
